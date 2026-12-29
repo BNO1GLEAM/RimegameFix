@@ -1,0 +1,336 @@
+diff --git a/WeaselTSF/CandidateList.cpp b/WeaselTSF/CandidateList.cpp
+index 0000000..1111111 100644
+--- a/WeaselTSF/CandidateList.cpp
++++ b/WeaselTSF/CandidateList.cpp
+@@ -3,11 +3,21 @@
+ #include "WeaselTSF.h"
+ #include "CandidateList.h"
+ #include <KeyEvent.h>
++#include <map>
+ #include <math.h>
++#include <mutex>
+ 
+ using namespace std;
+ using namespace weasel;
+ 
++namespace {
++// If the host reports that it will draw candidates itself (pbShow == FALSE)
++// but never asks us for the candidate strings, fall back to our own window.
++constexpr UINT kCandidateFallbackDelayMs = 200;
++std::mutex g_fallbackTimerMutex;
++std::map<UINT_PTR, CCandidateList*> g_fallbackTimers;
++}  // namespace
++
+ CCandidateList::CCandidateList(com_ptr<WeaselTSF> pTextService)
+     : _ui(make_unique<UI>()), _tsf(pTextService), _pbShow(TRUE) {
+   _cRef = 1;
+@@ -41,19 +51,20 @@ STDMETHODIMP CCandidateList::QueryInterface(REFIID riid, void** ppvObj) {
+ }
+ 
+ STDMETHODIMP_(ULONG) CCandidateList::AddRef(void) {
+-  return ++_cRef;
++  return static_cast<ULONG>(
++      InterlockedIncrement(reinterpret_cast<LONG*>(&_cRef)));
+ }
+ 
+ STDMETHODIMP_(ULONG) CCandidateList::Release(void) {
+-  LONG cr = --_cRef;
++  LONG cr = InterlockedDecrement(reinterpret_cast<LONG*>(&_cRef));
+ 
+-  assert(_cRef >= 0);
++  assert(cr >= 0);
+ 
+-  if (_cRef == 0) {
++  if (cr == 0) {
+     delete this;
+   }
+ 
+-  return cr;
++  return static_cast<ULONG>(cr);
+ }
+ 
+ STDMETHODIMP CCandidateList::GetDescription(BSTR* pbstr) {
+@@ -118,6 +129,7 @@ STDMETHODIMP CCandidateList::GetSelection(UINT* pSelectedCandidateIndex) {
+ }
+ 
+ STDMETHODIMP CCandidateList::GetString(UINT uIndex, BSTR* pbstr) {
++  _OnHostReadCandidates();
+   *pbstr = nullptr;
+   auto& cinfo = _ui->ctx().cinfo;
+   if (uIndex >= cinfo.candies.size())
+@@ -212,10 +224,47 @@ void CCandidateList::UpdateUI(const Context& ctx, const Status& status) {
+   if (_uiStarted)
+     _UpdateUIElement();
+ 
+-  if (status.composing)
+-    Show(_pbShow);
+-  else
++  if (!status.composing) {
++    _CancelFallbackTimer();
++    _fallbackShown = false;
+     Show(FALSE);
++    return;
++  }
++
++  if (_pbShow) {
++    Show(TRUE);
++    return;
++  }
++
++  // The host told TSF that it draws the candidate list itself.  Respect that
++  // while it actually reads the candidates (Delta Force), but do not trust it
++  // blindly: some games leave the list undrawn (LoL, DOTA2).  Give the host a
++  // short chance to call GetString, then show the Weasel window as fallback.
++  if (_hostReadCandidates) {
++    _CancelFallbackTimer();
++    if (_fallbackShown) {
++      _fallbackShown = false;
++      Show(FALSE);
++    }
++    return;
++  }
++
++  if (ctx.cinfo.candies.empty()) {
++    _CancelFallbackTimer();
++    if (_fallbackShown) {
++      _fallbackShown = false;
++      Show(FALSE);
++    }
++    return;
++  }
++
++  if (_fallbackShown) {
++    Show(TRUE);
++    return;
++  }
++
++  if (_uiStarted)
++    _ArmFallbackTimer();
+ }
+ 
+ void CCandidateList::UpdateStyle(const UIStyle& sty) {
+@@ -228,12 +277,16 @@ void CCandidateList::UpdateInputPosition(RECT const& rc) {
+ 
+ void CCandidateList::Destroy() {
+   // EndUI();
++  _CancelFallbackTimer();
++  _fallbackShown = false;
+   Show(FALSE);
+   _DisposeUIWindow();
+ }
+ 
+ void CCandidateList::DestroyAll() {
+   // EndUI();
++  _CancelFallbackTimer();
++  _fallbackShown = false;
+   Show(FALSE);
+   _DisposeUIWindowAll();
+ }
+@@ -283,9 +336,104 @@ HRESULT CCandidateList::_UpdateUIElement() {
+   return S_OK;
+ }
+ 
++VOID CALLBACK CCandidateList::_FallbackTimerProc(HWND,
++                                                 UINT,
++                                                 UINT_PTR idEvent,
++                                                 DWORD) {
++  CCandidateList* self = nullptr;
++  {
++    std::lock_guard<std::mutex> lock(g_fallbackTimerMutex);
++    auto it = g_fallbackTimers.find(idEvent);
++    if (it != g_fallbackTimers.end()) {
++      self = it->second;
++      g_fallbackTimers.erase(it);
++    }
++  }
++  if (!self)
++    return;
++  self->_fallbackTimer = 0;
++  try {
++    self->_OnFallbackTimer();
++  } catch (...) {
++    // This runs from a window-message callback in the host process. Letting a
++    // C++ exception escape would terminate the game, so keep the failure local.
++  }
++  self->Release();
++}
++
++void CCandidateList::_ArmFallbackTimer() {
++  if (_fallbackTimer != 0)
++    return;
++  UINT_PTR id = SetTimer(nullptr, 0, kCandidateFallbackDelayMs,
++                         &CCandidateList::_FallbackTimerProc);
++  if (!id)
++    return;
++  AddRef();
++  try {
++    std::lock_guard<std::mutex> lock(g_fallbackTimerMutex);
++    g_fallbackTimers[id] = this;
++  } catch (...) {
++    KillTimer(nullptr, id);
++    Release();
++    return;
++  }
++  _fallbackTimer = id;
++}
++
++void CCandidateList::_CancelFallbackTimer() {
++  if (_fallbackTimer == 0)
++    return;
++  UINT_PTR id = _fallbackTimer;
++  _fallbackTimer = 0;
++  KillTimer(nullptr, id);
++  bool hadTimer = false;
++  {
++    std::lock_guard<std::mutex> lock(g_fallbackTimerMutex);
++    auto it = g_fallbackTimers.find(id);
++    if (it != g_fallbackTimers.end()) {
++      g_fallbackTimers.erase(it);
++      hadTimer = true;
++    }
++  }
++  if (hadTimer)
++    Release();
++}
++
++void CCandidateList::_OnFallbackTimer() {
++  if (!_uiStarted || _pbShow || _hostReadCandidates)
++    return;
++  if (!_ui->status().composing || _ui->ctx().cinfo.candies.empty())
++    return;
++  if (_ui->hwnd() == nullptr) {
++    _ui->style() = _style;
++    _MakeUIWindow();
++    if (_ui->hwnd() != nullptr) {
++      // Create the Direct2D resources while hidden to avoid a blank first
++      // frame when the fallback candidate window becomes visible.
++      _ui->Refresh();
++      _ui->Hide();
++      _ui_warmed_up = true;
++    }
++  }
++  if (_ui->hwnd() == nullptr)
++    return;
++  _fallbackShown = true;
++  _ui->Show();
++}
++
++void CCandidateList::_OnHostReadCandidates() {
++  _hostReadCandidates = true;
++  // GetString() is called by the host while it is enumerating candidates.
++  // Do not destroy or show a window from inside that callback; the next
++  // UpdateUI() on the TSF thread will cancel the timer and hide the fallback.
++}
++
+ void CCandidateList::StartUI() {
+   if (_uiStarted)
+     return;
++  _CancelFallbackTimer();
++  _hostReadCandidates = false;
++  _fallbackShown = false;
+ 
+   com_ptr<ITfThreadMgr> pThreadMgr = _tsf->_GetThreadMgr();
+   if (!pThreadMgr) {
+@@ -325,6 +473,9 @@ void CCandidateList::StartUI() {
+ void CCandidateList::EndUI() {
+   if (!_uiStarted)
+     return;
++  _CancelFallbackTimer();
++  _hostReadCandidates = false;
++  _fallbackShown = false;
+ 
+   com_ptr<ITfThreadMgr> pThreadMgr = _tsf->_GetThreadMgr();
+   if (pThreadMgr) {
+diff --git a/WeaselTSF/CandidateList.h b/WeaselTSF/CandidateList.h
+index 0000000..1111111 100644
+--- a/WeaselTSF/CandidateList.h
++++ b/WeaselTSF/CandidateList.h
+@@ -76,6 +76,14 @@ class CCandidateList : public ITfIntegratableCandidateListUIElement,
+   // for CCandidateList::Destroy(), when inputing app exit
+   void _DisposeUIWindowAll();
+   void _MakeUIWindow();
++  void _ArmFallbackTimer();
++  void _CancelFallbackTimer();
++  void _OnFallbackTimer();
++  void _OnHostReadCandidates();
++  static VOID CALLBACK _FallbackTimerProc(HWND hwnd,
++                                          UINT message,
++                                          UINT_PTR idEvent,
++                                          DWORD dwTime);
+ 
+   std::unique_ptr<weasel::UI> _ui;
+   DWORD _cRef;
+@@ -88,6 +96,9 @@ class CCandidateList : public ITfIntegratableCandidateListUIElement,
+   bool _uiStarted = false;
+   weasel::UIStyle _style;
+   bool _ui_warmed_up = false;
++  bool _hostReadCandidates = false;
++  bool _fallbackShown = false;
++  UINT_PTR _fallbackTimer = 0;
+ 
+   com_ptr<ITfContext> _pContextDocument;
+ };
+diff --git a/WeaselTSF/Composition.cpp b/WeaselTSF/Composition.cpp
+index 0000000..1111111 100644
+--- a/WeaselTSF/Composition.cpp
++++ b/WeaselTSF/Composition.cpp
+@@ -166,11 +166,15 @@ STDMETHODIMP CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
+   ULONG nSelection;
+ 
+   if (FAILED(_pContext->QueryInterface(IID_ITfInsertAtSelection,
+-                                       (LPVOID*)&pInsertAtSelection)))
++                                       (LPVOID*)&pInsertAtSelection))) {
++    _pTextService->_FlushPendingUI();
+     return E_FAIL;
++  }
+   if (FAILED(_pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &selection,
+-                                     &nSelection)))
++                                     &nSelection))) {
++    _pTextService->_FlushPendingUI();
+     return E_FAIL;
++  }
+ 
+   if (_pComposition != nullptr && _pComposition->GetRange(&pRange) == S_OK) {
+     pRange->Collapse(ec, TF_ANCHOR_START);
+@@ -205,6 +209,13 @@ STDMETHODIMP CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
+       }
+     }
+     _pTextService->_SetCompositionPosition(rc);
++  } else {
++    // Some hosts, notably games, fail GetTextExt or return an empty rectangle
++    // for the composition. The pre-0.18.0 TSF front end still published every
++    // candidate update; in 0.18.0 the pending UI was only flushed from
++    // _SetCompositionPosition(), so candidates stayed invisible forever.
++    // Publish them at the last known position instead of dropping the update.
++    _pTextService->_FlushPendingUI();
+   }
+   return S_OK;
+ }
+@@ -212,18 +223,26 @@ STDMETHODIMP CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
+ /* Composition Window Handling */
+ BOOL WeaselTSF::_UpdateCompositionWindow(com_ptr<ITfContext> pContext) {
+   com_ptr<ITfContextView> pContextView;
+-  if (pContext->GetActiveView(&pContextView) != S_OK)
++  if (pContext->GetActiveView(&pContextView) != S_OK) {
++    _FlushPendingUI();
+     return FALSE;
++  }
+   com_ptr<CGetTextExtentEditSession> pEditSession;
+   pEditSession.Attach(
+       new CGetTextExtentEditSession(this, pContext, pContextView, _pComposition,
+                                     _cand->style().enhanced_position));
+   if (pEditSession == NULL) {
++    _FlushPendingUI();
+     return FALSE;
+   }
+   HRESULT hr;
+   pContext->RequestEditSession(_tfClientId, pEditSession,
+                                TF_ES_ASYNCDONTCARE | TF_ES_READ, &hr);
++  if (FAILED(hr)) {
++    // The extent session will never run. Do not leave its pending candidate
++    // update stranded.
++    _FlushPendingUI();
++  }
+   return SUCCEEDED(hr);
+ }
+ 
